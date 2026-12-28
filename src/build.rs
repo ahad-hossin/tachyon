@@ -118,6 +118,8 @@ pub struct RegisterAddress<'a> {
     pub postcode: &'a str,
     pub city: &'a str,
     pub district: &'a str,
+    /// keeps streets apart that name no town; empty when the register names one
+    pub state: &'a str,
     pub cc: &'a str,
     pub lon: f64,
     pub lat: f64,
@@ -1296,16 +1298,19 @@ impl Builder {
         let pc = a.postcode.trim();
         let ci = a.city.trim();
         let di = a.district.trim();
-        let cached = self.reg_last.as_ref().and_then(|(ls, lp, lc, lid)| (ls == st && lp == pc && lc == ci).then_some(*lid));
+        let state = a.state.trim();
+        // rows without a town are grouped by state, so "Main Street" in NC and in TX stay two streets
+        let town = if ci.is_empty() { state } else { ci };
+        let cached = self.reg_last.as_ref().and_then(|(ls, lp, lc, lid)| (ls == st && lp == pc && lc == town).then_some(*lid));
         let (id, created) = if let Some(existing) = cached {
             (existing, false)
         } else {
             let key = self.n.street_key(st);
-            let reg_key = (key, self.intern_reg_key(pc), self.intern_reg_key(ci));
+            let reg_key = (key, self.intern_reg_key(pc), self.intern_reg_key(town));
             let res = if let Some(&existing) = self.reg_map.get(&reg_key) {
                 (existing, false)
             } else {
-                let adm = self.n.adm(ci, di, "", "", a.cc, "");
+                let adm = self.n.adm(ci, di, "", state, a.cc, "");
                 let postcode = self.n.strs.id(pc);
                 let class = self.n.class("highway", "residential");
                 let names = vec![self.n.strs.id(st)];
@@ -1336,7 +1341,11 @@ impl Builder {
                 });
                 let city = self.n.adms[adm as usize][0];
                 self.m.note_adm(adm, city);
-                self.m.street_at.entry((key, city, postcode)).or_insert(id);
+                // with neither town nor postcode the key is only the name, which says nothing about where it is:
+                // such a street is found by distance through `by_name`
+                if state.is_empty() || !pc.is_empty() {
+                    self.m.street_at.entry((key, city, postcode)).or_insert(id);
+                }
                 self.m.by_name.entry(key).or_default().push(id);
                 self.reg_map.insert(reg_key, id);
                 self.reg_pending.push(id);
@@ -1350,10 +1359,10 @@ impl Builder {
                     lp.clear();
                     lp.push_str(pc);
                     lc.clear();
-                    lc.push_str(ci);
+                    lc.push_str(town);
                     *lid = res.0;
                 }
-                None => self.reg_last = Some((st.to_string(), pc.to_string(), ci.to_string(), res.0)),
+                None => self.reg_last = Some((st.to_string(), pc.to_string(), town.to_string(), res.0)),
             }
             res
         };
@@ -1447,6 +1456,7 @@ impl Builder {
                 postcode: &s.postcode,
                 city: &s.city,
                 district: &s.district,
+                state: "",
                 cc: &s.cc,
                 lon: *lon,
                 lat: *lat,
@@ -1654,7 +1664,8 @@ impl Builder {
                 k[2] = county;
                 changed = true;
             }
-            if k[3] == empty && state != empty {
+            // (the map's name also replaces the state code some registers give, "NC" -> "North Carolina")
+            if k[3] != state && state != empty {
                 k[3] = state;
                 changed = true;
             }

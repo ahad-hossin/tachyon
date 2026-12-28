@@ -1369,6 +1369,85 @@ fn reverse_layer_address_returns_all_house_numbers_without_pois_or_keep_cap() {
 }
 
 #[test]
+fn us_register_state_without_a_town_is_not_the_city() {
+    // issue #84: Overture's US rows are [state, town] and the town is often null
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-us-state-no-town", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let row = |cc: &str, lon: f64, lat: f64, street: &str, postcode: &str, levels: &str| {
+        format!(
+            "{{\"type\":\"Feature\",\"geometry\":{{\"type\":\"Point\",\"coordinates\":[{lon},{lat}]}},\"properties\":{{\"country\":\"{cc}\",\
+             \"street\":\"{street}\",\"number\":\"10\",\"postcode\":{postcode},\"address_levels\":{levels}}}}}\n"
+        )
+    };
+    let us = [
+        row("US", -78.0739, 35.4306, "Example Road", "\"27530\"", r#"[{"value":"NC"},{"value":null}]"#),
+        row("US", -78.5, 35.9, "Rural Road", "null", r#"["NC",null]"#),
+        row("US", -97.5, 32.9, "Rural Road", "null", r#"["TX",null]"#),
+        row("US", -77.9928, 35.3849, "Town Road", "\"27531\"", r#"["NC","Goldsboro"]"#),
+        row("US", -77.9, 35.3, "Other Road", "\"27531\"", r#"[null,"Goldsboro"]"#),
+    ];
+    let lv = [row("LV", 24.1052, 56.9496, "Brīvības iela", "\"1010\"", r#"[{"value":"Rīga"},{"value":null},{"value":null}]"#)];
+    for (cc, rows) in [("us", us.concat()), ("lv", lv.concat())] {
+        let path = dir.join(format!("{cc}.ndjson"));
+        std::fs::write(&path, rows).unwrap();
+        let mut b = Builder::new(cc, text::country_langs(cc));
+        tachyon::register::read_into(&path, cc, &mut b).unwrap();
+        b.finish_registers();
+        if cc == "us" {
+            // the map knows the full state name of one of the houses, and a road of the same name far away
+            b.add(&tachyon::build::Place {
+                kind: tachyon::build::Kind::House,
+                key: "place".into(),
+                value: "house".into(),
+                street: "Example Road".into(),
+                housenumber: "12".into(),
+                postcode: "27530".into(),
+                state: "North Carolina".into(),
+                cc: "us".into(),
+                lon: -78.0740,
+                lat: 35.4307,
+                osm_type: b'N',
+                osm_id: 1,
+                ..Default::default()
+            });
+            b.add(&tachyon::build::Place {
+                kind: tachyon::build::Kind::Street,
+                key: "highway".into(),
+                value: "residential".into(),
+                names: vec!["Rural Road".into()],
+                state: "Washington".into(),
+                cc: "us".into(),
+                lon: -120.5,
+                lat: 47.4,
+                osm_type: b'W',
+                osm_id: 2,
+                ..Default::default()
+            });
+        }
+        b.finish(&dir.join(format!("{cc}.idx")), "test").unwrap();
+    }
+
+    let w = World::open(&dir).unwrap();
+    let at = |lon: f64, lat: f64| {
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&w.reverse(lon, lat, 1, 1.0), "en")).unwrap();
+        let p = &v["features"][0]["properties"];
+        let field = |k: &str| p[k].as_str().unwrap_or("").to_string();
+        (field("city"), field("state"))
+    };
+    let pair = |city: &str, state: &str| (city.to_string(), state.to_string());
+    assert_eq!(at(-78.0739, 35.4306), pair("", "North Carolina"), "the map's state name wins over the code");
+    assert_eq!(at(-78.5, 35.9), pair("", "NC"));
+    assert_eq!(at(-97.5, 32.9), pair("", "TX"), "same street name in another state stays a street of its own");
+    assert_eq!(at(-120.5, 47.4), pair("", "Washington"), "a far road of the same name is not merged into the register's");
+    assert_eq!(at(-77.9928, 35.3849), pair("Goldsboro", ""));
+    assert_eq!(at(-77.9, 35.3), pair("Goldsboro", ""), "a lone second level is still the town");
+    assert_eq!(at(24.1052, 56.9496), pair("Rīga", ""), "outside the US a lone first level can be the town");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn house_number_hits_preserve_osm_type_and_osm_id() {
     // issue #25: house-number hits from both /api and /reverse must preserve osm_type and osm_id
     // (including N/W/R, negative deltas, register merge, and byte-identical photon_json output).

@@ -554,6 +554,7 @@ pub fn read_into(path: &Path, cc: &str, builder: &mut Builder) -> io::Result<Reg
             postcode: r.postcode,
             city: r.city,
             district: r.district,
+            state: r.state,
             cc,
             lon: r.lon,
             lat: r.lat,
@@ -592,6 +593,8 @@ struct AddrRow<'a> {
     postcode: &'a str,
     city: &'a str,
     district: &'a str,
+    /// only set when the register names a state but no town
+    state: &'a str,
     lon: f64,
     lat: f64,
 }
@@ -610,7 +613,8 @@ impl StreetGrouper {
         let pc = r.postcode.trim();
         let ci = r.city.trim();
         let di = r.district.trim();
-        let key = (st.to_lowercase(), pc.to_lowercase(), ci.to_lowercase());
+        let town = if ci.is_empty() { r.state.trim() } else { ci };
+        let key = (st.to_lowercase(), pc.to_lowercase(), town.to_lowercase());
         let entry = self.groups.entry(key).or_insert_with(|| RegisterStreet {
             names: vec![st.to_string()],
             postcode: pc.to_string(),
@@ -925,20 +929,26 @@ fn stream_ndjson(path: &Path, cc: &str, mut sink: impl FnMut(AddrRow<'_>)) -> io
         let postcode = first_str(&[&props.postcode, &props.postal_code, &props.code_postal, &props.plz, &props.postnr]);
         let mut city = first_str(&[&props.city, &props.woonplaatsnaam, &props.nom_commune, &props.locality, &props.postnrnavn]);
         let mut district = first_str(&[&props.district, &props.suburb, &props.region]);
+        let mut state = "";
 
         // Overture Maps stores sub-country hierarchy in `address_levels` (either `["NY", "New York"]` or `[{"value": ...}]`)
         if city.is_empty() {
             if let Some(ref levels) = props.address_levels {
                 is_overture = true;
-                let (mut prev, mut last, mut count) = ("", "", 0usize);
-                for item in levels {
+                let (mut prev, mut last, mut last_at, mut count) = ("", "", 0usize, 0usize);
+                for (i, item) in levels.iter().enumerate() {
                     if let Some(s) = item.0.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                         prev = last;
                         last = s;
+                        last_at = i;
                         count += 1;
                     }
                 }
-                if count >= 1 {
+                // In the US the first level is the state and the town after it is often null (issue #84). Elsewhere
+                // a lone first level can be the town itself (`["Rīga", null, null]` in Latvia).
+                if count == 1 && last_at == 0 && cc.eq_ignore_ascii_case("us") {
+                    state = last;
+                } else if count >= 1 {
                     city = last;
                 }
                 if district.is_empty() && count >= 3 {
@@ -958,7 +968,7 @@ fn stream_ndjson(path: &Path, cc: &str, mut sink: impl FnMut(AddrRow<'_>)) -> io
                 }
             }
         }
-        sink(AddrRow { street, alt_streets: &[], number, postcode, city, district, lon, lat });
+        sink(AddrRow { street, alt_streets: &[], number, postcode, city, district, state, lon, lat });
     }
     let source_label = if is_overture {
         if datasets.is_empty() {
@@ -1424,6 +1434,7 @@ fn stream_delimited(path: &Path, cc: &str, mut sink: impl FnMut(AddrRow<'_>)) ->
                         postcode: &postcode,
                         city: &city,
                         district,
+                        state: "",
                         lon,
                         lat,
                     });
@@ -1435,6 +1446,7 @@ fn stream_delimited(path: &Path, cc: &str, mut sink: impl FnMut(AddrRow<'_>)) ->
                     postcode: &postcode,
                     city: &city,
                     district,
+                    state: "",
                     lon,
                     lat,
                 });
@@ -1446,6 +1458,7 @@ fn stream_delimited(path: &Path, cc: &str, mut sink: impl FnMut(AddrRow<'_>)) ->
                     postcode: &postcode,
                     city: &city,
                     district,
+                    state: "",
                     lon,
                     lat,
                 });
@@ -1465,7 +1478,17 @@ fn stream_delimited(path: &Path, cc: &str, mut sink: impl FnMut(AddrRow<'_>)) ->
             format!("{base_hn}{suf}")
         };
 
-        sink(AddrRow { street: &street, alt_streets: &alt_streets, number: &number, postcode: &postcode, city: &city, district, lon, lat });
+        sink(AddrRow {
+            street: &street,
+            alt_streets: &alt_streets,
+            number: &number,
+            postcode: &postcode,
+            city: &city,
+            district,
+            state: "",
+            lon,
+            lat,
+        });
     }
     Ok(sc.label.to_string())
 }
